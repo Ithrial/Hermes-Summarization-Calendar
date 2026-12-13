@@ -43,6 +43,7 @@ def run_auxiliary_compression(
     prompt: str,
     *,
     ledger_root: Path | None = None,
+    timeout_s: float | None = None,
 ) -> AuxiliaryResult:
     """Invoke the configured auxiliary compression provider via Hermes.
 
@@ -52,6 +53,10 @@ def run_auxiliary_compression(
         The full prompt text (already built by chunker).
     ledger_root :
         Optional ledger root for any stateful operations (not used by this runner).
+    timeout_s :
+        Optional per-call timeout in seconds. When None (default), the
+        auxiliary.compression.timeout from Hermes config applies. When set,
+        overrides it for this specific call.
 
     Returns
     -------
@@ -94,7 +99,15 @@ def run_auxiliary_compression(
     extra_body = {"response_format": {"type": "json_object"}}
 
     try:
-        response = call_llm(task="compression", messages=messages, extra_body=extra_body)
+        if timeout_s is not None:
+            response = call_llm(
+                task="compression",
+                messages=messages,
+                extra_body=extra_body,
+                timeout=timeout_s,
+            )
+        else:
+            response = call_llm(task="compression", messages=messages, extra_body=extra_body)
     except Exception as exc:
         sanitized = _sanitize_error(f"Compression task failed: {exc}")
         logger.error(sanitized)

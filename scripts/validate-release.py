@@ -24,6 +24,9 @@ REQUIRED = (
     "dashboard/dist/style.css",
     "dashboard/plugin_api.py",
     "dashboard/hermes_summarization_calendar/__init__.py",
+    "plugin.yaml",
+    "desktop/plugin.js",
+    "desktop/test/helpers.test.mjs",
     "scripts/install-local.sh",
     "scripts/status-local.sh",
     "scripts/rollback-local.sh",
@@ -64,6 +67,17 @@ SECRET_PATTERNS = (
         r"\s*[:=]\s*[\"'][^\"'${<]{12,}[\"']"
     ),
 )
+DESKTOP_IMPORT_RE = re.compile(
+    r"""^import\s+(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+DESKTOP_FORBIDDEN = (
+    re.compile(r"(?<!\w)eval\s*\("),
+    re.compile(r"(?<!\w)new\s+Function\s*\("),
+    re.compile(r"(?<!\w)import\s*\("),
+)
+DESKTOP_HEX_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+ALLOWED_DESKTOP_IMPORTS = frozenset({"@hermes/plugin-sdk", "react", "react/jsx-runtime"})
 
 
 def tracked_files() -> list[str]:
@@ -123,6 +137,48 @@ def validate(expected_version: str | None = None) -> list[str]:
             errors.append("frontend bundle does not use the Hermes Plugin SDK")
         if not re.search(r"register\([\"']summarization-calendar[\"']", bundle):
             errors.append("frontend bundle does not register the manifest name")
+
+    # --- plugin.yaml validation (flat key: value, no PyYAML) ---
+    plugin_yaml_path = ROOT / "plugin.yaml"
+    if plugin_yaml_path.is_file():
+        plugin_fields: dict[str, str] = {}
+        for line in plugin_yaml_path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", line)
+            if m:
+                plugin_fields[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+        if plugin_fields.get("name") != "summarization-calendar":
+            errors.append("plugin.yaml name must be 'summarization-calendar'")
+        plugin_version = plugin_fields.get("version", "")
+        if plugin_version and version and plugin_version != version:
+            if not plugin_version.endswith("-dev"):
+                errors.append(
+                    f"plugin.yaml version {plugin_version!r} does not match "
+                    f"manifest version {version!r} and does not end in '-dev'"
+                )
+
+    # --- desktop/plugin.js static validation ---
+    desktop_path = ROOT / "desktop" / "plugin.js"
+    if desktop_path.is_file():
+        desktop_src = desktop_path.read_text(encoding="utf-8")
+        # Strip block comments and line comments for hex check
+        stripped = re.sub(r"/\*[\s\S]*?\*/", "", desktop_src)
+        stripped = re.sub(r"//[^\n]*", "", stripped)
+        hex_match = DESKTOP_HEX_RE.search(stripped)
+        if hex_match:
+            errors.append(
+                f"desktop/plugin.js contains hex colour literal: {hex_match.group()!r}"
+            )
+        for pattern in DESKTOP_FORBIDDEN:
+            if pattern.search(stripped):
+                errors.append(
+                    f"desktop/plugin.js contains forbidden construct: {pattern.pattern}"
+                )
+        for imp_match in DESKTOP_IMPORT_RE.finditer(desktop_src):
+            module = imp_match.group(1)
+            if module not in ALLOWED_DESKTOP_IMPORTS:
+                errors.append(
+                    f"desktop/plugin.js imports disallowed module: {module!r}"
+                )
 
     for relative in PUBLIC_TEXT:
         path = ROOT / relative

@@ -129,6 +129,31 @@ from hermes_summarization_calendar.batch_orchestrator import run_batch_summary
 # Keep module reference for helper calls
 import hermes_summarization_calendar.batch_jobs as batch_jobs
 
+from hermes_summarization_calendar.aggregate_orchestrator import (
+    AggregateOverlapError,
+    ResolvedRequest,
+    aggregates_for_date,
+    compute_aggregate_staleness,
+    generate_aggregate_summary,
+    validate_aggregate_request,
+)
+from hermes_summarization_calendar.aggregate_storage import (
+    check_staleness as _check_aggregate_staleness,
+    dissolve as _dissolve_aggregate,
+    is_dissolved as _is_aggregate_dissolved,
+    list_aggregate_versions as _list_aggregate_versions,
+    load_aggregate_summary as _load_aggregate,
+    rollback_aggregate_summary as _rollback_aggregate,
+    undissolve as _undissolve_aggregate,
+    validate_aggregate_id as _validate_aggregate_id,
+)
+from hermes_summarization_calendar.aggregate_jobs import (
+    acquire_aggregate_job as _acquire_aggregate_job,
+    fail_aggregate_job as _fail_aggregate_job,
+    load_aggregate_job as _load_aggregate_job,
+    recover_stale_aggregate_jobs as _recover_aggregate_jobs,
+)
+
 logger = logging.getLogger(__name__)
 
 import json
@@ -167,6 +192,19 @@ class BatchRequestBody(BaseModel):
     regenerate_current: bool = False
 
 
+class AggregateMember(BaseModel):
+    profile: str
+    session_id: str
+
+
+class AggregateRequestBody(BaseModel):
+    title: str
+    members: list[AggregateMember]
+    include_chain: bool = True
+    force_regenerate: bool = False
+    aggregate_id: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Startup hook -- recover stale locks (runs ONCE per process)
 # ---------------------------------------------------------------------------
@@ -185,6 +223,7 @@ def _on_startup() -> None:
             recovered = recover_stale_locks()
             recovered.extend(recover_stale_jobs())
             recovered.extend(recover_stale_batch_jobs(get_ledger_root()))
+            recovered.extend(_recover_aggregate_jobs())
         except Exception as exc:
             # Leave _startup_done false so a later request can retry.
             logger.warning(f"Stale lock recovery failed: {exc}")
@@ -1271,3 +1310,280 @@ def list_batch_summaries(
             for b in batches
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Aggregate (Super Session) API routes
+# ---------------------------------------------------------------------------
+
+_TITLE_MAX_LEN = 120
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate_aggregate_title(title: str) -> str:
+    if not isinstance(title, str):
+        raise HTTPException(status_code=400, detail="title must be a string")
+    stripped = title.strip()
+    if not stripped or len(stripped) > _TITLE_MAX_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"title must be 1..{_TITLE_MAX_LEN} characters after strip",
+        )
+    if _CONTROL_CHARS_RE.search(stripped):
+        raise HTTPException(
+            status_code=400,
+            detail="title must not contain control characters",
+        )
+    return stripped
+
+
+def _run_aggregate_worker(
+    title: str,
+    members: list[dict[str, str]],
+    include_chain: bool,
+    force_regenerate: bool,
+    pool_key: str,
+    aggregate_id: str,
+    existing_aggregate_id: str | None = None,
+) -> None:
+    try:
+        result = generate_aggregate_summary(
+            title, members, include_chain, force_regenerate,
+            slot_reserved=True,
+            existing_aggregate_id=existing_aggregate_id,
+        )
+        if result.status != "completed":
+            logger.error("Aggregate summary failed for %s: %s", pool_key, result.error)
+    except Exception as exc:
+        logger.exception("Unexpected aggregate worker failure: %s", exc)
+        try:
+            _fail_aggregate_job(aggregate_id, str(exc))
+        except Exception:
+            pass
+    finally:
+        _remove_worker(pool_key)
+
+
+@router.get("/aggregate-summaries")
+def get_aggregate_summaries(
+    date_str: str = Query(..., alias="date"),
+) -> dict[str, Any]:
+    _validate_date(date_str)
+    _ensure_startup()
+    profiles, _ = discover_all()
+    ledger_root = get_ledger_root()
+    aggregates = aggregates_for_date(date_str, profiles, ledger_root)
+    return {"date": date_str, "aggregates": aggregates}
+
+
+@router.post("/aggregate-summary", status_code=202)
+def post_aggregate_summary(
+    body: AggregateRequestBody = Body(...),
+) -> dict[str, Any]:
+    _ensure_startup()
+    title = _validate_aggregate_title(body.title)
+
+    if not body.members or len(body.members) > 50:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_members", "message": "members must contain 1..50 entries"},
+        )
+
+    for idx, m in enumerate(body.members):
+        _validate_session_identity(m.profile, m.session_id)
+
+    profiles, _ = discover_all()
+    ledger_root = get_ledger_root()
+
+    member_dicts = [{"profile": m.profile, "session_id": m.session_id} for m in body.members]
+
+    if body.aggregate_id is not None:
+        try:
+            _validate_aggregate_id(body.aggregate_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid aggregate_id") from None
+        _data, _meta = _load_aggregate(body.aggregate_id, ledger_root)
+        if _meta is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "aggregate_not_found", "message": "Aggregate does not exist"},
+            )
+        if _is_aggregate_dissolved(body.aggregate_id, ledger_root):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "aggregate_dissolved", "message": "Aggregate has been dissolved"},
+            )
+
+    try:
+        resolved = validate_aggregate_request(
+            title, member_dicts, body.include_chain, profiles,
+            ledger_root=ledger_root,
+            existing_aggregate_id=body.aggregate_id,
+        )
+    except AggregateOverlapError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "aggregate_overlap",
+                "aggregate_id": exc.existing_aggregate_id,
+                "message": str(exc),
+            },
+        ) from None
+    except ValueError as exc:
+        msg = str(exc)
+        if "not found" in msg.lower() and "session" in msg.lower():
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "session_not_found", "message": msg},
+            ) from None
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_request", "message": msg},
+        ) from None
+
+    agg_id = resolved.aggregate_id
+
+    _is_reactivate = False
+    if not body.force_regenerate and body.aggregate_id is None:
+        existing_data, existing_meta = _load_aggregate(agg_id, ledger_root)
+        if existing_data is not None and existing_meta is not None:
+            if _is_aggregate_dissolved(agg_id, ledger_root):
+                _is_reactivate = True
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": "aggregate_summary_already_exists",
+                        "message": "Aggregate summary already exists; set force_regenerate=true",
+                    },
+                )
+
+    if _acquire_aggregate_job(
+        agg_id, ledger_root,
+        title=title,
+        members=resolved.members,
+        include_chain=body.include_chain,
+    ) is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "concurrent_request", "message": "Aggregate job is already running or worker capacity is full"},
+        )
+
+    if _is_reactivate:
+        _undissolve_aggregate(agg_id, ledger_root)
+
+    pool_key = f"aggregate:{agg_id}"
+    worker = threading.Thread(
+        target=_run_aggregate_worker,
+        args=(title, member_dicts, body.include_chain, body.force_regenerate or _is_reactivate, pool_key, agg_id, body.aggregate_id),
+        daemon=True,
+        name=f"aggregate-worker-{agg_id[:12]}",
+    )
+    with _worker_lock:
+        if len(_worker_pool) >= _MAX_CONCURRENCY:
+            _fail_aggregate_job(agg_id, "Worker capacity is full", ledger_root)
+            raise HTTPException(status_code=503, detail="Worker capacity is full")
+        _worker_pool[pool_key] = worker
+    try:
+        worker.start()
+    except (RuntimeError, OSError) as exc:
+        with _worker_lock:
+            if _worker_pool.get(pool_key) is worker:
+                _worker_pool.pop(pool_key, None)
+        _fail_aggregate_job(agg_id, str(exc), ledger_root)
+        raise HTTPException(status_code=500, detail="Failed to start aggregate worker")
+
+    return {"status": "queued", "aggregate_id": agg_id, "job_id": pool_key}
+
+
+@router.get("/aggregate-summary")
+def get_aggregate_summary(
+    aggregate_id: str = Query(..., alias="aggregate_id"),
+) -> dict[str, Any]:
+    _ensure_startup()
+    try:
+        _validate_aggregate_id(aggregate_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid aggregate_id") from None
+
+    ledger_root = get_ledger_root()
+    data, meta = _load_aggregate(aggregate_id, ledger_root)
+    job = _load_aggregate_job(aggregate_id, ledger_root)
+
+    if data is None and meta is None and job is None:
+        raise HTTPException(status_code=404, detail="Aggregate not found")
+
+    profiles, _ = discover_all()
+    stale_result = compute_aggregate_staleness(
+        aggregate_id, profiles, ledger_root,
+    )
+
+    versions = _list_aggregate_versions(aggregate_id, ledger_root)
+
+    return {
+        "exists": data is not None and meta is not None,
+        "stale": stale_result.get("stale", False),
+        "stale_reason": stale_result.get("reason"),
+        "data": data,
+        "meta": meta,
+        "job_status": asdict(job) if job else None,
+        "versions": versions,
+        "members": meta.get("members", []) if meta else [],
+    }
+
+
+@router.post("/aggregate-summary/rollback")
+def post_aggregate_summary_rollback(
+    aggregate_id: str = Query(..., alias="aggregate_id"),
+    version: str = Query(...),
+    body: dict | None = Body(default=None),
+) -> dict[str, Any]:
+    _ensure_startup()
+    try:
+        _validate_aggregate_id(aggregate_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid aggregate_id") from None
+
+    from hermes_summarization_calendar.recap_storage import validate_version_id
+    if not validate_version_id(version):
+        raise HTTPException(status_code=400, detail="Invalid version ID")
+
+    ledger_root = get_ledger_root()
+    job = _load_aggregate_job(aggregate_id, ledger_root)
+    if job is not None and job.status == "running":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot restore an aggregate summary while generation is running",
+        )
+
+    restored = _rollback_aggregate(aggregate_id, version, ledger_root)
+    if restored is None:
+        raise HTTPException(status_code=404, detail="Aggregate summary version not found")
+
+    return {"status": "restored"}
+
+
+@router.post("/aggregate-summary/ungroup")
+def post_aggregate_summary_ungroup(
+    aggregate_id: str = Query(..., alias="aggregate_id"),
+) -> dict[str, Any]:
+    _ensure_startup()
+    try:
+        _validate_aggregate_id(aggregate_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid aggregate_id") from None
+
+    ledger_root = get_ledger_root()
+    data, meta = _load_aggregate(aggregate_id, ledger_root)
+    if data is None and meta is None:
+        raise HTTPException(status_code=404, detail="Aggregate not found")
+
+    job = _load_aggregate_job(aggregate_id, ledger_root)
+    if job is not None and job.status == "running":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot ungroup an aggregate while generation is running",
+        )
+
+    _dissolve_aggregate(aggregate_id, ledger_root)
+    return {"status": "dissolved"}

@@ -33,6 +33,7 @@ from hermes_summarization_calendar.dates import (
     date_str_from_ymd,
     unix_ts_to_utc_iso,
 )
+from hermes_summarization_calendar.hermes_root import resolve_hermes_root
 
 # Sessions with one of these ``source`` values belong to the plugin itself
 # and must be excluded so recap generation does not include its own output.
@@ -67,10 +68,15 @@ class CronRoot:
 
 
 def get_hermes_home() -> Path:
-    """Return HERMES_HOME or the default ``~/.hermes``."""
-    val = os.environ.get("HERMES_HOME")
-    if val:
-        return Path(val).expanduser()
+    """Return HERMES_HOME or the default ``~/.hermes``.
+
+    When the desktop app scopes a request to a profile the env var contains
+    ``<root>/profiles/<name>``; we always resolve back to the ROOT so profile
+    discovery sees every profile.
+    """
+    resolved = resolve_hermes_root(os.environ.get("HERMES_HOME"))
+    if resolved is not None:
+        return resolved
     return Path.home() / ".hermes"
 
 

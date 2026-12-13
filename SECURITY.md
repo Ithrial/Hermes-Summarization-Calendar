@@ -17,6 +17,7 @@ Hermes Dashboard backend plugin routes use the Dashboard's local trust model and
 - Summarization Calendar writes only beneath `$HERMES_HOME/summarization-calendar` unless `LEDGER_ROOT` is explicitly set.
 - Summary artifacts can contain sensitive information derived from conversations and tool activity. Protect the Hermes home directory and backups accordingly.
 - Manual summary generation sends the selected transcript slice to the configured compression provider. A remote provider receives that content under its own privacy terms.
+- A Super Session summary sends the raw transcript text of every session in the combined chain (which can span several days and is chunked, never truncated) to the same configured compression provider. Nothing runs automatically; each generation or regeneration is started by an explicit click.
 - The plugin does not require or ship API keys. Provider credentials remain managed by Hermes.
 - Known filesystem paths, process IDs, and credential-like values are removed
   from normal health, job-status, generation-error, and batch-creation error

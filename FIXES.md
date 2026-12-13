@@ -110,7 +110,7 @@ single boundary redactor for error text that crosses the HTTP boundary:
 
 ## QA finding 3 (Important) — legacy `POST /recap` raw-transcript generation
 
-**Decision (Sean, 2026-08-16):** retire generation, keep read/management access.
+**Decision (maintainer, 2026-08-16):** retire generation, keep read/management access.
 
 **Problem.** The route was callable by any Dashboard-authorized API caller and
 collected whole-day raw transcripts for model processing, bypassing the

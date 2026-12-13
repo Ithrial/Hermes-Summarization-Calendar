@@ -58,3 +58,9 @@ MAX_SESSION_SOURCE_BYTES = 2 * 1024 * 1024  # 2,097,152 bytes = 2 MiB
 # for pathological chunking and for the extra calls made by hierarchical
 # reduction.
 MAX_SESSION_PROVIDER_CALLS = 64
+
+# Per-call wall-clock timeout (seconds) for aggregate (Super Session) provider
+# calls. Shorter than the global auxiliary.compression.timeout (600s) because
+# aggregate generation makes many sequential calls; a single hung request should
+# fail fast so the retry/recovery path can proceed.
+AGGREGATE_CALL_TIMEOUT_SECONDS = 180

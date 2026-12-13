@@ -41,11 +41,13 @@ node --test \
     tests/test_frontend.js \
     tests/test_frontend_calendar.js \
     tests/test_frontend_runtime.js \
-    tests/test_frontend_security.js
+    tests/test_frontend_security.js \
+    desktop/test/helpers.test.mjs
 
 echo "== Static validation =="
 "$PYTHON" -m compileall -q dashboard scripts tests
 node --check dashboard/dist/index.js
+node --check desktop/plugin.js
 for script in scripts/*.sh; do
     bash -n "$script"
 done

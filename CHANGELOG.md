@@ -2,6 +2,30 @@
 
 All notable changes to Hermes Summarization Calendar are documented here.
 
+## 1.3.0 — 2026-12-13
+
+### Added
+- **Super Sessions** (Desktop page; additive backend routes `GET/POST /aggregate-summary(ies)`, `/aggregate-summary/rollback`, `/aggregate-summary/ungroup`): combine the sessions of one conversation that Hermes split through context compression into a single logical session, summarised across the whole chain and shown on every day any member was active. Tick sessions and press **Combine**; *Include whole chain* (default on) pulls in every earlier and later session linked through `parent_session_id`. Super Sessions are summarised from the raw transcripts (not from saved per-session summaries) using the same lossless chunking, 48 KiB prompt cap and call budget as session summaries, with server-authored session-boundary markers. Regenerate appends a version to the same Super Session; **History** and **Restore** work as for sessions; **Ungroup** is a soft, reversible dissolve (re-combining the same sessions revives it and keeps its history). Daily roll-ups deliberately ignore Super Sessions. Design: `docs/super-session-design.md`.
+- Super Session reliability: one retry per model call on malformed output, on the router's `structured_output_failed` 502 and on a timeout; a 180 s per-call timeout on this path only (the global `auxiliary.compression.timeout` is unchanged); a snapshot taken at the start of a run so a chat that keeps growing can still be summarised (the result is then reported **Stale** until regenerated). Output validation is unchanged: unknown keys are still rejected.
+- **Desktop / web-hosted app front end** (`desktop/plugin.js`, single-file ESM on the Hermes Desktop plugin SDK) with a root `plugin.yaml` manifest. It reproduces the Web Dashboard page against the same backend routes and ledger: month grid, day detail (sessions, cron runs, agent-generated-session filter, open-chat link), per-session summary generate/regenerate with polling, staleness badge, version history with restore, batch summarization (selection, progress, status chips, resume after reopen), and the daily roll-up (generate, history, restore).
+- Node tests for the Desktop page's pure helpers (`desktop/test/helpers.test.mjs`).
+- `docs/desktop-port-plan.md` and per-step briefs under `docs/desktop-port-refs/` recording how the port was built.
+
+### Fixed
+- Backend: daily roll-ups no longer fail on busy days. A day whose single roll-up prompt exceeded the 48 KiB safety ceiling (for example 17 summaries plus ~100 per-run cron lines = 72 KB) was rejected outright. Oversized days are now reduced hierarchically (grouped partial roll-ups, then one final reduction that receives cron status counts instead of per-run lines), bounded by the existing provider-call budget; every prompt stays under the ceiling. Small days behave exactly as before (one call, same prompt).
+- Backend: a roll-up whose inputs change while the model runs is retried once from fresh inputs before failing. Output computed from superseded inputs is still never published.
+- Backend: Hermes root is now resolved correctly when requests are profile-scoped, so profile discovery and the ledger no longer follow a profile directory instead of the real Hermes home (`tests/test_profile_scope_root.py`).
+
+### Changed
+- Desktop page: cron runs are no longer shown in the month grid or day panel (the app's Routines view lists them by day); the Daily Roll-up controls moved to the top of the day panel, with the roll-up text in a scrollable block. The Web Dashboard page is unchanged.
+- Documentation: README describes both front ends; the root `plugin.yaml` is now part of the package (it declares no tools or hooks). `dashboard/` behavior, routes and stored data formats are unchanged; the Web Dashboard page remains the behavioral reference for the Desktop page.
+
+### Known issues
+- `hermes plugins validate` warns that the backend imports `agent.auxiliary_client.call_llm`, an internal Hermes module (catalog rule 9). Unchanged from 1.2.x; tracked for a follow-up if Hermes exposes a public seam.
+- One malformed model output in any chunk of a very long session fails that session's summary; retrying normally succeeds. (Super Session summaries retry once automatically.)
+- A Super Session is limited by the existing per-job call and prompt budgets; a very long chain fails with a clear message rather than publishing a partial summary.
+- Super Session summaries send raw transcripts of every member session to the configured compression model; see `SECURITY.md`.
+
 ## 1.2.4 — 2026-08-16
 
 ### Security

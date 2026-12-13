@@ -29,6 +29,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from hermes_summarization_calendar.hermes_root import resolve_hermes_root
+
 logger = logging.getLogger(__name__)
 
 # Default ledger roots. The constants preserve a convenient test seam when
@@ -45,10 +47,13 @@ def _configured_ledger_roots() -> tuple[Path, Path]:
     must therefore be resolved at call time rather than captured at import,
     because the Dashboard and isolated test instances may select it after
     importing the plugin package.
+
+    When the desktop app scopes a request to a profile the env var contains
+    ``<root>/profiles/<name>``; we always resolve back to the ROOT so the
+    ledger is never written into a profile-scoped directory.
     """
-    hermes_home = os.environ.get("HERMES_HOME")
-    if hermes_home:
-        home = Path(hermes_home).expanduser()
+    home = resolve_hermes_root(os.environ.get("HERMES_HOME"))
+    if home is not None:
         return home / "summarization-calendar", home / "daily-ledger"
     return DEFAULT_LEDGER_ROOT, LEGACY_LEDGER_ROOT
 
