@@ -51,9 +51,25 @@ class TestHealthEndpoint:
         assert data["status"] == "ok"
         assert data["plugin_name"] == "summarization-calendar"
         assert data["version"] == "1.3.0"
+        # Default scope: only the ACTIVE (default) profile is discovered.
+        assert data["profiles_discovered"] == 1
+        assert data["readable_sources"] == 1
+        assert data["cron_readable"] is True
+
+    def test_health_cross_profile_opt_in(self, test_hermes_home):
+        home, _ = test_hermes_home
+        app = _make_app(home)
+        client = TestClient(app)
+
+        resp = client.get(
+            "/api/plugins/summarization-calendar/health",
+            params={"profiles": "named-profile"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        # Opt-in adds the selected sibling profile to the active default.
         assert data["profiles_discovered"] == 2
         assert data["readable_sources"] == 2
-        assert data["cron_readable"] is True
 
     def test_health_no_absolute_paths(self, test_hermes_home):
         home, _ = test_hermes_home
@@ -244,6 +260,63 @@ class TestDayEndpoint:
         data = resp.json()
         assert data["chicago_midnight_utc"] == "2026-11-01T05:00:00Z"
         assert data["chicago_next_midnight_utc"] == "2026-11-02T06:00:00Z"
+
+
+class TestProfileScoping:
+    """Active-profile scoping with explicit cross-profile opt-in.
+
+    Teknium review fix: by default /day and /month expose ONLY the active
+    profile's activity; a sibling profile's sessions appear only when it is
+    explicitly selected via the ``profiles`` opt-in.
+    """
+
+    def test_day_active_profile_only_by_default(self, test_hermes_home):
+        home, _ = test_hermes_home
+        app = _make_app(home)
+        client = TestClient(app)
+
+        resp = client.get("/api/plugins/summarization-calendar/day?date=2026-03-08")
+        assert resp.status_code == 200
+        session_ids = {s["session_id"] for s in resp.json()["sessions"]}
+        # Active default profile sessions are present.
+        assert "20260308_100000_bbb" in session_ids
+        # Sibling named-profile session is NOT leaked by default.
+        assert "named_20260308_001" not in session_ids
+
+    def test_day_cross_profile_opt_in(self, test_hermes_home):
+        home, _ = test_hermes_home
+        app = _make_app(home)
+        client = TestClient(app)
+
+        resp = client.get(
+            "/api/plugins/summarization-calendar/day",
+            params={"date": "2026-03-08", "profiles": "named-profile"},
+        )
+        assert resp.status_code == 200
+        session_ids = {s["session_id"] for s in resp.json()["sessions"]}
+        # Opt-in exposes the sibling profile alongside the active one.
+        assert "named_20260308_001" in session_ids
+        assert "20260308_100000_bbb" in session_ids
+
+    def test_month_active_profile_only_by_default(self, test_hermes_home):
+        home, _ = test_hermes_home
+        app = _make_app(home)
+        client = TestClient(app)
+
+        resp = client.get("/api/plugins/summarization-calendar/month?year=2026&month=3")
+        assert resp.status_code == 200
+        march_8 = next(d for d in resp.json()["days"] if d["date"] == "2026-03-08")
+        # Only the default profile's sessions counted (named-profile excluded).
+        default_only = march_8["session_count"]
+
+        opt = client.get(
+            "/api/plugins/summarization-calendar/month",
+            params={"year": 2026, "month": 3, "profiles": "named-profile"},
+        )
+        assert opt.status_code == 200
+        opt_8 = next(d for d in opt.json()["days"] if d["date"] == "2026-03-08")
+        # Adding the named profile (one extra session on that day) increases count.
+        assert opt_8["session_count"] == default_only + 1
 
 
 class TestWorkerStartErrorHygiene:

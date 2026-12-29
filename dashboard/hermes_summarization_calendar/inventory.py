@@ -33,7 +33,15 @@ from hermes_summarization_calendar.dates import (
     date_str_from_ymd,
     unix_ts_to_utc_iso,
 )
-from hermes_summarization_calendar.hermes_root import resolve_hermes_root
+from hermes_summarization_calendar.hermes_root import (
+    active_profile_label,
+    resolve_active_profile_home,
+    resolve_hermes_root,
+)
+
+# Profile labels accepted for an explicit cross-profile opt-in.  Mirrors the
+# API identity pattern and rejects path separators / traversal by construction.
+_PROFILE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 # Sessions with one of these ``source`` values belong to the plugin itself
 # and must be excluded so recap generation does not include its own output.
@@ -68,81 +76,107 @@ class CronRoot:
 
 
 def get_hermes_home() -> Path:
-    """Return HERMES_HOME or the default ``~/.hermes``.
+    """Return the ACTIVE profile home: ``HERMES_HOME`` or ``~/.hermes``.
 
-    When the desktop app scopes a request to a profile the env var contains
-    ``<root>/profiles/<name>``; we always resolve back to the ROOT so profile
-    discovery sees every profile.
+    Resolved per call so a profile-scoped request (``HERMES_HOME`` set to
+    ``<root>/profiles/<name>``) is served from that profile's own directory
+    and never reaches into a sibling profile or the shared root by default.
+    The profile segment is preserved, not stripped back to the root.
     """
-    resolved = resolve_hermes_root(os.environ.get("HERMES_HOME"))
+    resolved = resolve_active_profile_home(os.environ.get("HERMES_HOME"))
     if resolved is not None:
         return resolved
     return Path.home() / ".hermes"
 
 
 def discover_profiles(hermes_home: Path | None = None) -> list[ProfileSource]:
-    """Find all canonical state.db files.
+    """Find the ACTIVE profile's canonical ``state.db`` only.
 
-    Returns the default profile (``<HERMES_HOME>/state.db``) first, followed
-    by each immediate sub-directory under ``profiles/<name>/state.db``.
-    Symlink escapes, backups, and snapshots are ignored.
+    Returns a single-element list for the profile whose home is
+    *hermes_home* (the default profile when ``HERMES_HOME`` is the plain
+    root, the named profile when it is ``<root>/profiles/<name>``), or an
+    empty list when that database is missing or unsafe.  Sibling profiles
+    under ``profiles/`` are NOT enumerated by default: cross-profile viewing
+    is an explicit opt-in via :func:`discover_selected`.  Symlink escapes,
+    backups, and snapshots are ignored.
     """
     if hermes_home is None:
         hermes_home = get_hermes_home()
     home = hermes_home.resolve()
+    label = active_profile_label(hermes_home)
 
-    results: list[ProfileSource] = []
-
-    # Default profile
     default_db = home / "state.db"
     if _is_canonical_db(default_db, home):
-        results.append(ProfileSource(db_path=default_db, label="default"))
-
-    # Named profiles
-    profiles_dir = home / "profiles"
-    if profiles_dir.is_dir():
-        for child in sorted(profiles_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            profile_db = child / "state.db"
-            if _is_canonical_db(profile_db, home):
-                results.append(
-                    ProfileSource(db_path=profile_db, label=child.name)
-                )
-
-    return results
+        return [ProfileSource(db_path=default_db, label=label)]
+    return []
 
 
 def discover_cron_roots(hermes_home: Path | None = None) -> list[CronRoot]:
-    """Find all canonical cron roots.
+    """Find the ACTIVE profile's cron root only.
 
-    Returns ``<HERMES_HOME>/cron`` (label "default") plus each immediate
-    ``<HERMES_HOME>/profiles/<name>/cron``, rejecting symlink escapes.
-    A root with only jobs.json and no executions.db is harmless — it
-    contributes zero runs.
+    Returns ``<hermes_home>/cron`` when it exists and is safe (label from the
+    active profile), otherwise an empty list.  Sibling profiles' cron roots
+    are NOT enumerated by default; see :func:`discover_selected` for the
+    explicit cross-profile opt-in.
     """
     if hermes_home is None:
         hermes_home = get_hermes_home()
     home = hermes_home.resolve()
+    label = active_profile_label(hermes_home)
 
-    roots: list[CronRoot] = []
-
-    # Default cron root
     default_cron = home / "cron"
     if _is_canonical_dir(default_cron, home):
-        roots.append(CronRoot(cron_dir=default_cron, label="default"))
+        return [CronRoot(cron_dir=default_cron, label=label)]
+    return []
 
-    # Profile-specific cron roots
-    profiles_dir = home / "profiles"
-    if profiles_dir.is_dir():
-        for child in sorted(profiles_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            profile_cron = child / "cron"
-            if _is_canonical_dir(profile_cron, home):
-                roots.append(CronRoot(cron_dir=profile_cron, label=child.name))
 
-    return roots
+def discover_selected(
+    selected: list[str],
+    hermes_home: Path | None = None,
+) -> tuple[list[ProfileSource], list[CronRoot]]:
+    """Explicit cross-profile opt-in: resolve *selected* profile labels.
+
+    Each label is mapped to a profile home under the Hermes ROOT —
+    ``default`` → the root, ``<name>`` → ``<root>/profiles/<name>`` — and
+    only included when its ``state.db`` is canonical (safe, in-tree).  The
+    active profile is always included even if the caller omits it, so
+    opt-in viewing never hides the profile the request already owns.
+    Unknown/unsafe labels are skipped.  This is the only path that walks
+    sibling profiles.
+    """
+    if hermes_home is None:
+        hermes_home = get_hermes_home()
+    root = resolve_hermes_root(hermes_home)
+    if root is None:
+        return [], []
+    resolved_root = root.resolve()
+    active_label = active_profile_label(hermes_home)
+
+    # De-duplicate while keeping order; always include the active profile.
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for label in [active_label, *selected]:
+        if (
+            isinstance(label, str)
+            and label not in seen
+            and _PROFILE_LABEL_RE.fullmatch(label)
+        ):
+            seen.add(label)
+            wanted.append(label)
+
+    profiles: list[ProfileSource] = []
+    cron_roots: list[CronRoot] = []
+    for label in wanted:
+        prof_home = resolved_root if label == "default" else resolved_root / "profiles" / label
+        db = prof_home / "state.db"
+        if _is_canonical_db(db, resolved_root):
+            profiles.append(ProfileSource(db_path=db, label=label))
+        cron = prof_home / "cron"
+        if _is_canonical_dir(cron, resolved_root):
+            cron_roots.append(CronRoot(cron_dir=cron, label=label))
+
+    return profiles, cron_roots
+
 
 
 def _is_canonical_db(path: Path, hermes_home: Path) -> bool:
@@ -773,9 +807,20 @@ def check_health(
 # ---------------------------------------------------------------------------
 
 
-def discover_all(hermes_home: Path | None = None) -> tuple[list[ProfileSource], list[CronRoot]]:
-    """Discover profiles and cron roots in one call."""
+def discover_all(
+    hermes_home: Path | None = None,
+    selected: list[str] | None = None,
+) -> tuple[list[ProfileSource], list[CronRoot]]:
+    """Discover profiles and cron roots in one call.
+
+    Default (``selected`` empty/None): only the ACTIVE profile — its
+    ``state.db`` and ``cron`` — never a sibling profile.
+
+    Explicit cross-profile opt-in (``selected`` non-empty): the ACTIVE
+    profile plus the named profiles, resolved under the Hermes ROOT by
+    :func:`discover_selected`.
+    """
     home = hermes_home or get_hermes_home()
-    profiles = discover_profiles(home)
-    cron_roots = discover_cron_roots(home)
-    return profiles, cron_roots
+    if selected:
+        return discover_selected(list(selected), home)
+    return discover_profiles(home), discover_cron_roots(home)

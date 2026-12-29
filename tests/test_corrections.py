@@ -90,7 +90,7 @@ class TestBatchErrorSanitization:
         monkeypatch.setattr(
             plugin_api,
             "_build_day_inventory_safe",
-            lambda _date, _root: type(
+            lambda *_a: type(
                 "Inventory", (), {
                     "sessions": [
                         type(
@@ -369,21 +369,34 @@ def multi_cron_home(tmp_path):
 
 
 class TestMultiCronRoots:
+    def test_default_scope_active_cron_only(self, multi_cron_home):
+        """By default only the ACTIVE profile's cron root is read."""
+        _, cron_roots = discover_all(multi_cron_home)
+        assert {cr.label for cr in cron_roots} == {"default"}
+
     def test_all_cron_roots_discovered(self, multi_cron_home):
-        """Must find both default and profile cron roots."""
-        profiles, cron_roots = discover_all(multi_cron_home)
+        """Cross-profile opt-in finds default and profile cron roots."""
+        profiles, cron_roots = discover_all(multi_cron_home, ["secondary"])
         # Check profile labels from cron roots
         cron_labels = {cr.label for cr in cron_roots}
         assert "default" in cron_labels
         assert "secondary" in cron_labels
 
     def test_aggregated_cron_runs(self, multi_cron_home):
-        """build_day_inventory must return executions from all cron roots."""
-        profiles, cron_roots = discover_all(multi_cron_home)
+        """With opt-in, build_day_inventory returns executions from all roots."""
+        profiles, cron_roots = discover_all(multi_cron_home, ["secondary"])
         inv = build_day_inventory("2026-03-08", profiles, cron_roots)
         exec_ids = {r.execution_id for r in inv.cron_runs}
         assert "def_exec_1" in exec_ids
         assert "secondary_exec_1" in exec_ids
+
+    def test_default_scope_excludes_sibling_cron(self, multi_cron_home):
+        """Without opt-in the sibling profile's cron run is not leaked."""
+        profiles, cron_roots = discover_all(multi_cron_home)
+        inv = build_day_inventory("2026-03-08", profiles, cron_roots)
+        exec_ids = {r.execution_id for r in inv.cron_runs}
+        assert "def_exec_1" in exec_ids
+        assert "secondary_exec_1" not in exec_ids
 
 
 # ====================================================================

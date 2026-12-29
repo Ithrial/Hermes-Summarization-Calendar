@@ -121,25 +121,39 @@ class TestOpenReadonly:
 
 
 class TestProfileDiscovery:
-    def test_discovers_default_and_named(self, test_hermes_home):
+    def test_default_scope_active_only(self, test_hermes_home):
+        """Default discovery returns ONLY the active (default) profile."""
         home, _ = test_hermes_home
         profiles = discover_profiles(home)
+        labels = [p.label for p in profiles]
+        assert labels == ["default"]
+
+    def test_cross_profile_opt_in(self, test_hermes_home):
+        """Explicit selection adds sibling profiles."""
+        home, _ = test_hermes_home
+        profiles, _ = discover_all(home, ["named-profile"])
         labels = [p.label for p in profiles]
         assert "default" in labels
         assert "named-profile" in labels
 
-    def test_no_extra_profiles(self, test_hermes_home):
-        """Should not find phantom profiles."""
+    def test_no_extra_profiles_by_default(self, test_hermes_home):
+        """Default discovery must not enumerate sibling profiles."""
         home, _ = test_hermes_home
         profiles = discover_profiles(home)
-        # Only default + named-profile created
-        assert len(profiles) == 2
+        # Only the active default profile, never named-profile.
+        assert len(profiles) == 1
 
     def test_cron_root_discovered(self, test_hermes_home):
         home, _ = test_hermes_home
         cron_roots = discover_cron_roots(home)
         assert len(cron_roots) >= 1
         assert any((cr.cron_dir / "executions.db").is_file() for cr in cron_roots)
+
+    def test_default_scope_cron_excludes_sibling(self, test_hermes_home):
+        """Default cron discovery returns only the active profile's cron root."""
+        home, _ = test_hermes_home
+        cron_roots = discover_cron_roots(home)
+        assert [cr.label for cr in cron_roots] == ["default"]
 
     def test_empty_home(self, empty_hermes_home):
         profiles = discover_profiles(empty_hermes_home)
@@ -376,9 +390,22 @@ class TestBuildDayInventory:
 
 
 class TestHealth:
-    def test_health_ok(self, test_hermes_home):
+    def test_health_active_profile_only(self, test_hermes_home):
+        """Default health scope checks ONLY the active (default) profile."""
         home, _ = test_hermes_home
         profiles, cron_roots = discover_all(home)
+
+        sources, cron_readable = check_health(profiles, cron_roots)
+        assert len(sources) == 1  # active default profile only
+        assert sources[0].profile_label == "default"
+        readable = [s for s in sources if s.readable]
+        assert len(readable) == 1
+        assert cron_readable is True
+
+    def test_health_cross_profile_opt_in(self, test_hermes_home):
+        """Explicit selection checks active + selected profiles."""
+        home, _ = test_hermes_home
+        profiles, cron_roots = discover_all(home, ["named-profile"])
 
         sources, cron_readable = check_health(profiles, cron_roots)
         assert len(sources) == 2  # default + named-profile

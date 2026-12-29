@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from hermes_summarization_calendar.hermes_root import resolve_hermes_root
+from hermes_summarization_calendar.hermes_root import resolve_active_profile_home
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ LEGACY_LEDGER_ROOT = Path.home() / ".hermes" / "daily-ledger"
 
 
 def _configured_ledger_roots() -> tuple[Path, Path]:
-    """Return new and legacy roots under the active Hermes home.
+    """Return the new and legacy ledger roots under the ACTIVE profile home.
 
     ``HERMES_HOME`` is process configuration, not the user's shell home. It
     must therefore be resolved at call time rather than captured at import,
@@ -49,10 +49,12 @@ def _configured_ledger_roots() -> tuple[Path, Path]:
     importing the plugin package.
 
     When the desktop app scopes a request to a profile the env var contains
-    ``<root>/profiles/<name>``; we always resolve back to the ROOT so the
-    ledger is never written into a profile-scoped directory.
+    ``<root>/profiles/<name>``; the ledger then lives under that profile's
+    own directory, so one profile's recaps are never written into, or read
+    back out of, another profile's store. The default profile (plain root)
+    keeps the shared ``<root>/summarization-calendar`` location.
     """
-    home = resolve_hermes_root(os.environ.get("HERMES_HOME"))
+    home = resolve_active_profile_home(os.environ.get("HERMES_HOME"))
     if home is not None:
         return home / "summarization-calendar", home / "daily-ledger"
     return DEFAULT_LEDGER_ROOT, LEGACY_LEDGER_ROOT

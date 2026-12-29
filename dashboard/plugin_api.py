@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import functools
 import re
 import secrets
 import sys
@@ -292,6 +293,32 @@ def _find_canonical_session(
     return None
 
 
+def _parse_profile_selection(raw: str | None) -> list[str] | None:
+    """Parse the optional ``profiles`` cross-profile opt-in query param.
+
+    ``None`` / blank means *no opt-in* → the caller is scoped to the active
+    profile only.  A comma-separated list selects additional profiles by
+    label for explicit cross-profile viewing; safety of each label is
+    enforced during discovery, so unknown/unsafe labels are skipped there.
+    """
+    if raw is None or not isinstance(raw, str):
+        return None
+    labels = [part.strip() for part in raw.split(",")]
+    labels = [label for label in labels if label]
+    return labels or None
+
+
+def _discover_scoped(
+    selected: list[str] | None,
+) -> tuple[list[Any], list[Any]]:
+    """Resolve (profiles, cron_roots) for a request's profile scope.
+
+    Default (``selected`` falsy): the ACTIVE profile only.  Explicit
+    opt-in: the active profile plus the selected profiles.
+    """
+    return discover_all(selected=selected)
+
+
 def _session_version_dict(version: Any) -> dict[str, Any]:
     return {
         "version_id": version.version_id,
@@ -318,11 +345,21 @@ def _remove_worker(pool_key: str) -> None:
 
 
 def _run_session_worker(
-    date_str: str, profile: str, session_id: str, pool_key: str
+    date_str: str,
+    profile: str,
+    session_id: str,
+    pool_key: str,
+    profiles: list[Any] | None = None,
+    cron_roots: list[Any] | None = None,
 ) -> None:
     try:
         result = generate_session_summary(
-            date_str, profile, session_id, slot_reserved=True
+            date_str,
+            profile,
+            session_id,
+            profiles=profiles,
+            cron_roots=cron_roots,
+            slot_reserved=True,
         )
         if result.status != "completed":
             logger.error("Session summary failed for %s: %s", pool_key, result.error)
@@ -336,9 +373,19 @@ def _run_session_worker(
         _remove_worker(pool_key)
 
 
-def _run_rollup_worker(date_str: str, pool_key: str) -> None:
+def _run_rollup_worker(
+    date_str: str,
+    pool_key: str,
+    profiles: list[Any] | None = None,
+    cron_roots: list[Any] | None = None,
+) -> None:
     try:
-        result = generate_rollup(date_str, slot_reserved=True)
+        result = generate_rollup(
+            date_str,
+            profiles=profiles,
+            cron_roots=cron_roots,
+            slot_reserved=True,
+        )
         if result.status != "completed":
             logger.error("Roll-up failed for %s: %s", date_str, result.error)
     except Exception as exc:
@@ -356,16 +403,24 @@ def _run_rollup_worker(date_str: str, pool_key: str) -> None:
 # ---------------------------------------------------------------------------
 
 @router.get("/health")
-def health() -> dict[str, Any]:
-    """Plugin health check."""
+def health(
+    profiles_param: str | None = Query(default=None, alias="profiles"),
+) -> dict[str, Any]:
+    """Plugin health check.
+
+    ``profiles`` is an optional cross-profile opt-in (comma-separated
+    labels); without it only the ACTIVE profile is checked.
+    """
     # Run startup hook on first health check
     try:
         _on_startup()
     except Exception:
         pass
 
-    profiles, cron_roots = discover_all()
-    sources, cron_readable = check_health(profiles, cron_roots)
+    profile_sources, cron_roots = _discover_scoped(
+        _parse_profile_selection(profiles_param)
+    )
+    sources, cron_readable = check_health(profile_sources, cron_roots)
 
     readable = sum(1 for s in sources if s.readable)
     unreadable_labels = [s.profile_label for s in sources if not s.readable]
@@ -375,7 +430,7 @@ def health() -> dict[str, Any]:
         status=status,
         plugin_name="summarization-calendar",
         version=__version__,
-        profiles_discovered=len(profiles),
+        profiles_discovered=len(profile_sources),
         readable_sources=readable,
         cron_readable=cron_readable,
         unreadable_sources=unreadable_labels,
@@ -392,14 +447,19 @@ def health() -> dict[str, Any]:
 def month(
     year: int = Query(..., ge=2000, le=2100),
     month_param: int = Query(..., alias="month", ge=1, le=12),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     """Return activity counts for every day in a calendar month.
 
     Includes ``has_recap`` and ``recap_stale`` flags derived from stored
     recaps without mutating source DBs.
+
+    ``profiles`` is an optional cross-profile opt-in; without it only the
+    ACTIVE profile contributes to the grid.
     """
     _validate_year_month(year, month_param)
-    profiles, cron_roots = discover_all()
+    selected = _parse_profile_selection(profiles)
+    profiles, cron_roots = _discover_scoped(selected)
     inventory = build_month_inventory(year, month_param, profiles, cron_roots)
 
     # Enrich each day cell with recap existence and staleness
@@ -455,10 +515,15 @@ def month(
 @router.get("/day")
 def day(
     date_str: str = Query(..., alias="date", description="Calendar date in YYYY-MM-DD format"),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
-    """Return day metadata enriched with cheap per-session summary status."""
+    """Return day metadata enriched with cheap per-session summary status.
+
+    ``profiles`` is an optional cross-profile opt-in; without it only the
+    ACTIVE profile's sessions and cron runs are listed.
+    """
     _validate_date(date_str)
-    profiles, cron_roots = discover_all()
+    profiles, cron_roots = _discover_scoped(_parse_profile_selection(profiles))
     inventory = build_day_inventory(date_str, profiles, cron_roots)
     result = day_inventory_to_dict(inventory)
     ledger_root = get_ledger_root()
@@ -495,16 +560,21 @@ def day(
 @router.get("/recap")
 def get_recap(
     date_str: str = Query(..., alias="date", description="Calendar date in YYYY-MM-DD format"),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     """Check the status of a recap for a given date.
 
     Returns metadata and data if available, plus staleness flag.
     Never includes filesystem paths or raw transcripts.
+
+    ``profiles`` is an optional cross-profile opt-in used when recomputing the
+    day fingerprint for the staleness check; without it only the ACTIVE
+    profile contributes.
     """
     _validate_date(date_str)
 
     try:
-        profiles, cron_roots = discover_all()
+        profiles, cron_roots = _discover_scoped(_parse_profile_selection(profiles))
         day_inv = build_day_inventory(date_str, profiles, cron_roots)
     except Exception:
         day_inv = None
@@ -653,10 +723,11 @@ def get_session_summary(
     date_str: str = Query(..., alias="date"),
     profile: str = Query(...),
     session_id: str = Query(...),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     _validate_date(date_str)
     _validate_session_identity(profile, session_id)
-    profiles, cron_roots = discover_all()
+    profiles, cron_roots = _discover_scoped(_parse_profile_selection(profiles))
     inventory = build_day_inventory(date_str, profiles, cron_roots)
     canonical = _find_canonical_session(inventory.sessions, profile, session_id)
     if canonical is None:
@@ -701,12 +772,13 @@ def post_session_summary(
     profile: str = Query(...),
     session_id: str = Query(...),
     body: RecapRequestBody | None = Body(default=None),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     _validate_date(date_str)
     _validate_session_identity(profile, session_id)
     _ensure_startup()
-    profiles, cron_roots = discover_all()
-    inventory = build_day_inventory(date_str, profiles, cron_roots)
+    profile_sources, cron_roots = _discover_scoped(_parse_profile_selection(profiles))
+    inventory = build_day_inventory(date_str, profile_sources, cron_roots)
     canonical = _find_canonical_session(inventory.sessions, profile, session_id)
     if canonical is None:
         raise HTTPException(status_code=404, detail="Session not found for selected date")
@@ -730,7 +802,7 @@ def post_session_summary(
     pool_key = "session:" + artifact_key(date_str, profile, session_id)
     worker = threading.Thread(
         target=_run_session_worker,
-        args=(date_str, profile, session_id, pool_key),
+        args=(date_str, profile, session_id, pool_key, profile_sources, cron_roots),
         daemon=True,
         name=f"summary-worker-{pool_key[-12:]}",
     )
@@ -807,9 +879,10 @@ def post_session_summary_rollback(
 @router.get("/rollup")
 def get_rollup(
     date_str: str = Query(..., alias="date"),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     _validate_date(date_str)
-    profiles, cron_roots = discover_all()
+    profiles, cron_roots = _discover_scoped(_parse_profile_selection(profiles))
     result = check_rollup_status(
         date_str, profiles, cron_roots, get_ledger_root()
     )
@@ -824,10 +897,11 @@ def get_rollup(
 def post_rollup(
     date_str: str = Query(..., alias="date"),
     body: RecapRequestBody | None = Body(default=None),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     _validate_date(date_str)
     _ensure_startup()
-    profiles, cron_roots = discover_all()
+    profiles, cron_roots = _discover_scoped(_parse_profile_selection(profiles))
     ledger_root = get_ledger_root()
     current = check_rollup_status(date_str, profiles, cron_roots, ledger_root)
     force = body.force_regenerate if body else False
@@ -854,7 +928,7 @@ def post_rollup(
     pool_key = f"rollup:{date_str}"
     worker = threading.Thread(
         target=_run_rollup_worker,
-        args=(date_str, pool_key),
+        args=(date_str, pool_key, profiles, cron_roots),
         daemon=True,
         name=f"rollup-worker-{date_str}",
     )
@@ -914,10 +988,14 @@ def post_rollup_rollback(
 # Batch summary API routes
 # ---------------------------------------------------------------------------
 
-def _build_day_inventory_safe(date_str: str, ledger_root: Path) -> Any | None:
+def _build_day_inventory_safe(
+    date_str: str,
+    ledger_root: Path,
+    selected: list[str] | None = None,
+) -> Any | None:
     """Build day inventory for validation, return None if unavailable."""
     try:
-        profiles, cron_roots = discover_all()
+        profiles, cron_roots = _discover_scoped(selected)
         return build_day_inventory(date_str, profiles, cron_roots)
     except Exception:
         return None
@@ -928,10 +1006,30 @@ def _run_batch_worker(
     batch_id: str,
     pool_key: str,
     ledger_root: Path,
+    profiles: list[Any] | None = None,
+    cron_roots: list[Any] | None = None,
 ) -> None:
     """Worker thread for batch summary generation."""
+    # Cross-profile opt-in: pin the request's resolved profile scope for both
+    # the coordinator's per-member inventory re-check and each member's
+    # generation, so a batch can summarise sessions outside the active
+    # profile.  Default (profiles None) keeps the active-profile behaviour.
+    discover_dep = None
+    generate_dep = None
+    if profiles is not None:
+        scoped_cron = cron_roots or []
+        discover_dep = lambda: (profiles, scoped_cron)  # noqa: E731
+        generate_dep = functools.partial(
+            generate_session_summary, profiles=profiles, cron_roots=scoped_cron
+        )
     try:
-        result = run_batch_summary(date, batch_id, ledger_root=ledger_root)
+        result = run_batch_summary(
+            date,
+            batch_id,
+            ledger_root=ledger_root,
+            discover_all_deps=discover_dep,
+            generate_summary=generate_dep,
+        )
         status = result.get("status")
         if status not in {"completed", "partial"}:
             error = result.get("error")
@@ -975,6 +1073,7 @@ def _run_batch_worker(
 def post_batch_summary(
     date_str: str = Query(..., alias="date", description="Calendar date in YYYY-MM-DD format"),
     body: BatchRequestBody | None = Body(default=None),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     """Create and queue a batch of session summaries.
 
@@ -983,9 +1082,16 @@ def post_batch_summary(
     - Creates durable batch through accepted storage API
     - Creates exactly one daemon coordinator thread
     - Returns 202 with persisted batch object
+
+    ``profiles`` is an optional cross-profile opt-in: when present the batch
+    validates members against, and summarises within, the ACTIVE profile plus
+    the selected profiles.
     """
     _validate_date(date_str)
     _ensure_startup()
+
+    selected = _parse_profile_selection(profiles)
+    profile_sources, cron_roots = _discover_scoped(selected)
 
     if body is None or not body.sessions:
         raise HTTPException(
@@ -1042,8 +1148,10 @@ def post_batch_summary(
 
     ledger_root = get_ledger_root()
 
-    # Build canonical day inventory once before accepting anything
-    day_inventory = _build_day_inventory_safe(date_str, ledger_root)
+    # Build canonical day inventory once before accepting anything, honoring
+    # the same profile scope (active, or active + selected opt-in) the worker
+    # will summarise within.
+    day_inventory = _build_day_inventory_safe(date_str, ledger_root, selected)
     if day_inventory is None:
         raise HTTPException(
             status_code=500,
@@ -1135,7 +1243,7 @@ def post_batch_summary(
             )
         worker = threading.Thread(
             target=_run_batch_worker,
-            args=(date_str, batch_id, pool_key, ledger_root),
+            args=(date_str, batch_id, pool_key, ledger_root, profile_sources, cron_roots),
             daemon=True,
             name=f"batch-coordinator-{batch_id}",
         )
@@ -1345,10 +1453,12 @@ def _run_aggregate_worker(
     pool_key: str,
     aggregate_id: str,
     existing_aggregate_id: str | None = None,
+    profiles: list[Any] | None = None,
 ) -> None:
     try:
         result = generate_aggregate_summary(
             title, members, include_chain, force_regenerate,
+            profiles=profiles,
             slot_reserved=True,
             existing_aggregate_id=existing_aggregate_id,
         )
@@ -1367,10 +1477,11 @@ def _run_aggregate_worker(
 @router.get("/aggregate-summaries")
 def get_aggregate_summaries(
     date_str: str = Query(..., alias="date"),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     _validate_date(date_str)
     _ensure_startup()
-    profiles, _ = discover_all()
+    profiles, _ = _discover_scoped(_parse_profile_selection(profiles))
     ledger_root = get_ledger_root()
     aggregates = aggregates_for_date(date_str, profiles, ledger_root)
     return {"date": date_str, "aggregates": aggregates}
@@ -1379,6 +1490,7 @@ def get_aggregate_summaries(
 @router.post("/aggregate-summary", status_code=202)
 def post_aggregate_summary(
     body: AggregateRequestBody = Body(...),
+    profiles_param: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     _ensure_startup()
     title = _validate_aggregate_title(body.title)
@@ -1392,7 +1504,7 @@ def post_aggregate_summary(
     for idx, m in enumerate(body.members):
         _validate_session_identity(m.profile, m.session_id)
 
-    profiles, _ = discover_all()
+    profiles, _ = _discover_scoped(_parse_profile_selection(profiles_param))
     ledger_root = get_ledger_root()
 
     member_dicts = [{"profile": m.profile, "session_id": m.session_id} for m in body.members]
@@ -1475,7 +1587,7 @@ def post_aggregate_summary(
     pool_key = f"aggregate:{agg_id}"
     worker = threading.Thread(
         target=_run_aggregate_worker,
-        args=(title, member_dicts, body.include_chain, body.force_regenerate or _is_reactivate, pool_key, agg_id, body.aggregate_id),
+        args=(title, member_dicts, body.include_chain, body.force_regenerate or _is_reactivate, pool_key, agg_id, body.aggregate_id, profiles),
         daemon=True,
         name=f"aggregate-worker-{agg_id[:12]}",
     )
@@ -1499,6 +1611,7 @@ def post_aggregate_summary(
 @router.get("/aggregate-summary")
 def get_aggregate_summary(
     aggregate_id: str = Query(..., alias="aggregate_id"),
+    profiles: str | None = Query(default=None, alias="profiles"),
 ) -> dict[str, Any]:
     _ensure_startup()
     try:
@@ -1513,7 +1626,7 @@ def get_aggregate_summary(
     if data is None and meta is None and job is None:
         raise HTTPException(status_code=404, detail="Aggregate not found")
 
-    profiles, _ = discover_all()
+    profiles, _ = _discover_scoped(_parse_profile_selection(profiles))
     stale_result = compute_aggregate_staleness(
         aggregate_id, profiles, ledger_root,
     )

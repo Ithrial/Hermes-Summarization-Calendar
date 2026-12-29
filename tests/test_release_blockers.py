@@ -202,7 +202,7 @@ def test_pending_workers_count_toward_global_limit(monkeypatch, tmp_path):
     monkeypatch.setattr(
         api,
         "_build_day_inventory_safe",
-        lambda date_str, ledger_root: SimpleNamespace(sessions=[_member(int(date_str[-2:]))]),
+        lambda date_str, ledger_root, *a: SimpleNamespace(sessions=[_member(int(date_str[-2:]))]),
     )
     monkeypatch.setattr(concurrency, "release_generation_slot", lambda *args, **kwargs: None)
     monkeypatch.setattr(api.threading, "Thread", PendingThread)
@@ -403,7 +403,7 @@ def test_get_recap_includes_public_version_history(monkeypatch, tmp_path: Path):
     """Calendar rollback controls need version metadata in the recap response."""
     from types import SimpleNamespace
 
-    monkeypatch.setattr(api, "discover_all", lambda: ([], []))
+    monkeypatch.setattr(api, "discover_all", lambda *a, **k: ([], []))
     monkeypatch.setattr(
         api,
         "build_day_inventory",

@@ -1,12 +1,15 @@
-"""Tests for HERMES_HOME root normalisation (profile-scoped → root).
+"""Tests for ACTIVE-profile scoping of discovery, inventory, and the ledger.
 
-Verifies that when the desktop app scopes a request to a profile
-(HERMES_HOME=<root>/profiles/<name>), both profile discovery and the
-summary ledger always operate on the ROOT.
+Teknium review fix: when the desktop app scopes a request to a profile
+(``HERMES_HOME=<root>/profiles/<name>``), inventory/profile discovery, cron
+reads, and the summary ledger must use ONLY that active profile.  Enumerating
+every profile — the previous behaviour — is now an explicit cross-profile
+opt-in with selected profiles.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -15,16 +18,83 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "dashboard"))
 
 import pytest
 
-from hermes_summarization_calendar.hermes_root import resolve_hermes_root
+from hermes_summarization_calendar.hermes_root import (
+    active_profile_label,
+    resolve_active_profile_home,
+    resolve_hermes_root,
+)
 from hermes_summarization_calendar.inventory import (
     discover_all,
+    discover_cron_roots,
+    discover_profiles,
+    discover_selected,
     build_day_inventory,
 )
 from hermes_summarization_calendar.recap_storage import get_ledger_root
 
 
 # ---------------------------------------------------------------------------
-# Unit tests for resolve_hermes_root
+# Unit tests: resolve_active_profile_home
+# ---------------------------------------------------------------------------
+
+
+class TestResolveActiveProfileHome:
+    def test_none_returns_none(self):
+        assert resolve_active_profile_home(None) is None
+
+    def test_empty_string_returns_none(self):
+        assert resolve_active_profile_home("") is None
+
+    def test_plain_root_unchanged(self):
+        assert resolve_active_profile_home("/home/user/.hermes") == Path(
+            "/home/user/.hermes"
+        )
+
+    def test_profile_scoped_is_preserved(self):
+        # No stripping: the profile directory IS the active home.
+        result = resolve_active_profile_home("/root/profiles/work")
+        assert result == Path("/root/profiles/work")
+
+    def test_tilde_expansion(self, monkeypatch):
+        monkeypatch.setenv("HOME", "/fake-home")
+        assert resolve_active_profile_home("~/.hermes") == Path("/fake-home/.hermes")
+
+    def test_tilde_profile_scoped_preserved(self, monkeypatch):
+        monkeypatch.setenv("HOME", "/fake-home")
+        result = resolve_active_profile_home("~/.hermes/profiles/work")
+        assert result == Path("/fake-home/.hermes/profiles/work")
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: active_profile_label
+# ---------------------------------------------------------------------------
+
+
+class TestActiveProfileLabel:
+    def test_none_is_default(self):
+        assert active_profile_label(None) == "default"
+
+    def test_empty_is_default(self):
+        assert active_profile_label("") == "default"
+
+    def test_plain_root_is_default(self):
+        assert active_profile_label("/root/.hermes") == "default"
+
+    def test_profiles_dir_itself_is_default(self):
+        assert active_profile_label("/root/profiles") == "default"
+
+    def test_named_profile(self):
+        assert active_profile_label("/root/profiles/work") == "work"
+
+    def test_path_input_named(self):
+        assert active_profile_label(Path("/root/profiles/work")) == "work"
+
+    def test_path_input_default(self):
+        assert active_profile_label(Path("/root/.hermes")) == "default"
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: resolve_hermes_root (cross-profile enumeration only)
 # ---------------------------------------------------------------------------
 
 
@@ -32,42 +102,31 @@ class TestResolveHermesRoot:
     def test_none_returns_none(self):
         assert resolve_hermes_root(None) is None
 
-    def test_empty_string_returns_none(self):
+    def test_empty_returns_none(self):
         assert resolve_hermes_root("") is None
 
     def test_plain_root_unchanged(self):
-        result = resolve_hermes_root("/home/user/.hermes")
-        assert result == Path("/home/user/.hermes")
+        assert resolve_hermes_root("/home/user/.hermes") == Path("/home/user/.hermes")
 
     def test_profile_scoped_returns_grandparent(self):
-        result = resolve_hermes_root("/root/profiles/work")
-        assert result == Path("/root")
+        assert resolve_hermes_root("/root/profiles/work") == Path("/root")
 
     def test_profiles_dir_itself_unchanged(self):
-        result = resolve_hermes_root("/root/profiles")
-        assert result == Path("/root/profiles")
+        assert resolve_hermes_root("/root/profiles") == Path("/root/profiles")
 
     def test_trailing_slash(self):
-        result = resolve_hermes_root("/root/profiles/work/")
-        assert result == Path("/root")
+        assert resolve_hermes_root("/root/profiles/work/") == Path("/root")
 
-    def test_tilde_expansion(self, monkeypatch):
-        monkeypatch.setenv("HOME", "/fake-home")
-        result = resolve_hermes_root("~/.hermes")
-        assert result == Path("/fake-home/.hermes")
-
-    def test_tilde_profile_scoped(self, monkeypatch):
-        monkeypatch.setenv("HOME", "/fake-home")
-        result = resolve_hermes_root("~/.hermes/profiles/work")
-        assert result == Path("/fake-home/.hermes")
+    def test_path_input_profile_scoped(self):
+        assert resolve_hermes_root(Path("/root/profiles/work")) == Path("/root")
 
     def test_grandparent_contains_word_profiles(self):
-        result = resolve_hermes_root("/x/myprofiles/p")
-        assert result == Path("/x/myprofiles/p")
+        # Only an exact "profiles" parent segment is stripped.
+        assert resolve_hermes_root("/x/myprofiles/p") == Path("/x/myprofiles/p")
 
 
 # ---------------------------------------------------------------------------
-# Integration: discover_all and build_day_inventory with profile-scoped env
+# Fixtures: temp Hermes home with default + one named profile + cron
 # ---------------------------------------------------------------------------
 
 
@@ -167,93 +226,217 @@ def _create_state_db_with_sessions(db_path: Path, session_ids: list[str]) -> Non
     conn.close()
 
 
+def _create_cron_root(cron_dir: Path, execution_id: str) -> None:
+    """Create a cron root with a single 2026-03-08 (Chicago) execution."""
+    cron_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(cron_dir / "executions.db"))
+    conn.execute("""
+        CREATE TABLE executions (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            process_id TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            claimed_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            error TEXT
+        )
+    """)
+    conn.execute(
+        """INSERT INTO executions (id, job_id, source, process_id, pid, status,
+           claimed_at, started_at, finished_at, error)
+           VALUES (?, ?, 'builtin', 'proc', 1, 'completed',
+           '2026-03-08T09:00:00.000000-06:00', NULL, NULL, NULL)""",
+        (execution_id, f"job-{execution_id}"),
+    )
+    conn.commit()
+    conn.close()
+    (cron_dir / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": f"job-{execution_id}", "name": "Job"}]})
+    )
+
+
 @pytest.fixture
 def hermes_root(tmp_path: Path) -> Path:
-    """Build a temp root with default state.db (1 session) and profiles/work/state.db (2 sessions)."""
+    """Root with default state.db (1 session) + profiles/work/state.db (2)."""
     root = tmp_path / "hermes-root"
     root.mkdir()
 
-    default_session = "20260308_default_001"
-    _create_state_db_with_sessions(root / "state.db", [default_session])
+    _create_state_db_with_sessions(root / "state.db", ["20260308_default_001"])
+    _create_cron_root(root / "cron", "exec_default")
 
     work_dir = root / "profiles" / "work"
     work_dir.mkdir(parents=True)
-    work_sessions = ["20260308_work_001", "20260308_work_002"]
-    _create_state_db_with_sessions(work_dir / "state.db", work_sessions)
+    _create_state_db_with_sessions(
+        work_dir / "state.db", ["20260308_work_001", "20260308_work_002"]
+    )
+    _create_cron_root(work_dir / "cron", "exec_work")
 
     return root
 
 
-class TestDiscoverAllProfileScope:
-    def test_identical_labels_root_env(self, hermes_root: Path, monkeypatch):
-        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
-        monkeypatch.delenv("LEDGER_ROOT", raising=False)
-        profiles, _ = discover_all()
-        labels = sorted(p.label for p in profiles)
-        assert labels == ["default", "work"]
-
-    def test_identical_labels_profile_scoped_env(self, hermes_root: Path, monkeypatch):
-        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
-        monkeypatch.delenv("LEDGER_ROOT", raising=False)
-        profiles, _ = discover_all()
-        labels = sorted(p.label for p in profiles)
-        assert labels == ["default", "work"]
-
-    def test_both_envs_return_same_labels(self, hermes_root: Path, monkeypatch):
-        monkeypatch.delenv("LEDGER_ROOT", raising=False)
-
-        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
-        profiles_root, _ = discover_all()
-        labels_root = sorted(p.label for p in profiles_root)
-
-        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
-        profiles_scoped, _ = discover_all()
-        labels_scoped = sorted(p.label for p in profiles_scoped)
-
-        assert labels_root == labels_scoped
-
-    def test_build_day_inventory_same_sessions_both_envs(self, hermes_root: Path, monkeypatch):
-        monkeypatch.delenv("LEDGER_ROOT", raising=False)
-        date_str = "2026-03-08"
-
-        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
-        profiles_root, cron_root = discover_all()
-        inv_root = build_day_inventory(date_str, profiles_root, cron_root)
-        ids_root = sorted(s.session_id for s in inv_root.sessions)
-
-        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
-        profiles_scoped, cron_scoped = discover_all()
-        inv_scoped = build_day_inventory(date_str, profiles_scoped, cron_scoped)
-        ids_scoped = sorted(s.session_id for s in inv_scoped.sessions)
-
-        assert ids_root == ids_scoped
-        assert len(ids_root) == 3
+DATE = "2026-03-08"
 
 
 # ---------------------------------------------------------------------------
-# Integration: ledger root normalisation
+# Default discovery: ACTIVE profile only
+# ---------------------------------------------------------------------------
+
+
+class TestDiscoverProfilesActiveScope:
+    def test_plain_root_env_sees_only_default(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        monkeypatch.delenv("LEDGER_ROOT", raising=False)
+        profiles, _ = discover_all()
+        assert sorted(p.label for p in profiles) == ["default"]
+
+    def test_profile_scoped_env_sees_only_named(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
+        monkeypatch.delenv("LEDGER_ROOT", raising=False)
+        profiles, _ = discover_all()
+        assert sorted(p.label for p in profiles) == ["work"]
+
+    def test_default_discovery_no_sibling_leak(
+        self, hermes_root: Path, monkeypatch
+    ):
+        """The named profile must NOT appear when the default profile is active."""
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        labels = [p.label for p in discover_profiles()]
+        assert "work" not in labels
+
+
+class TestDiscoverCronActiveScope:
+    def test_plain_root_env_default_cron_only(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        _, cron_roots = discover_all()
+        assert sorted(cr.label for cr in cron_roots) == ["default"]
+
+    def test_profile_scoped_env_named_cron_only(
+        self, hermes_root: Path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
+        _, cron_roots = discover_all()
+        assert sorted(cr.label for cr in cron_roots) == ["work"]
+
+
+class TestBuildDayInventoryScope:
+    def test_plain_root_env_default_sessions_only(
+        self, hermes_root: Path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        profiles, cron_roots = discover_all()
+        inv = build_day_inventory(DATE, profiles, cron_roots)
+        assert sorted(s.session_id for s in inv.sessions) == ["20260308_default_001"]
+
+    def test_profile_scoped_env_named_sessions_only(
+        self, hermes_root: Path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
+        profiles, cron_roots = discover_all()
+        inv = build_day_inventory(DATE, profiles, cron_roots)
+        assert sorted(s.session_id for s in inv.sessions) == [
+            "20260308_work_001",
+            "20260308_work_002",
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Explicit cross-profile opt-in with selected profiles
+# ---------------------------------------------------------------------------
+
+
+class TestCrossProfileOptIn:
+    def test_select_sibling_from_default(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        profiles, cron_roots = discover_all(selected=["work"])
+        assert sorted(p.label for p in profiles) == ["default", "work"]
+        assert sorted(cr.label for cr in cron_roots) == ["default", "work"]
+
+    def test_active_profile_always_included(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        # Selecting only work still includes the active default profile.
+        profiles, _ = discover_all(selected=["work"])
+        labels = {p.label for p in profiles}
+        assert "default" in labels
+        assert "work" in labels
+
+    def test_select_default_from_named_profile(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
+        profiles, _ = discover_all(selected=["default"])
+        assert sorted(p.label for p in profiles) == ["default", "work"]
+
+    def test_opt_in_day_inventory_includes_both(
+        self, hermes_root: Path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        profiles, cron_roots = discover_all(selected=["work"])
+        inv = build_day_inventory(DATE, profiles, cron_roots)
+        assert sorted(s.session_id for s in inv.sessions) == [
+            "20260308_default_001",
+            "20260308_work_001",
+            "20260308_work_002",
+        ]
+
+    def test_unknown_label_skipped(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        profiles, _ = discover_all(selected=["ghost"])
+        # Only the active default profile survives; unknown label is dropped.
+        assert [p.label for p in profiles] == ["default"]
+
+    def test_traversal_label_rejected(self, hermes_root: Path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        profiles, _ = discover_all(selected=["../escape", ".."])
+        assert [p.label for p in profiles] == ["default"]
+
+    def test_discover_selected_includes_active_when_empty(
+        self, hermes_root: Path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
+        # Empty selection via discover_selected still yields the active profile.
+        profiles, _ = discover_selected([], hermes_root / "profiles" / "work")
+        assert [p.label for p in profiles] == ["work"]
+
+
+# ---------------------------------------------------------------------------
+# Ledger root: per ACTIVE profile, resolved per call
 # ---------------------------------------------------------------------------
 
 
 class TestLedgerRootProfileScope:
-    def test_ledger_root_under_root_when_profile_scoped(self, hermes_root: Path, monkeypatch):
+    def test_ledger_under_named_profile_home_when_scoped(
+        self, hermes_root: Path, monkeypatch
+    ):
         monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
         monkeypatch.delenv("LEDGER_ROOT", raising=False)
         result = get_ledger_root()
-        expected = (hermes_root / "summarization-calendar").resolve()
+        expected = (hermes_root / "profiles" / "work" / "summarization-calendar").resolve()
         assert result == expected
-        assert "profiles" not in str(result)
 
-    def test_ledger_root_under_root_when_plain(self, hermes_root: Path, monkeypatch):
+    def test_ledger_under_root_when_plain(
+        self, hermes_root: Path, monkeypatch
+    ):
         monkeypatch.setenv("HERMES_HOME", str(hermes_root))
         monkeypatch.delenv("LEDGER_ROOT", raising=False)
         result = get_ledger_root()
         expected = (hermes_root / "summarization-calendar").resolve()
         assert result == expected
 
-    def test_ledger_root_env_override_wins(self, hermes_root: Path, monkeypatch, tmp_path: Path):
+    def test_ledger_roots_are_isolated_between_profiles(
+        self, hermes_root: Path, monkeypatch
+    ):
+        monkeypatch.delenv("LEDGER_ROOT", raising=False)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root))
+        default_ledger = get_ledger_root()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
+        work_ledger = get_ledger_root()
+        assert default_ledger != work_ledger
+
+    def test_ledger_root_env_override_wins(
+        self, hermes_root: Path, monkeypatch, tmp_path: Path
+    ):
         custom = tmp_path / "custom-ledger"
         monkeypatch.setenv("HERMES_HOME", str(hermes_root / "profiles" / "work"))
         monkeypatch.setenv("LEDGER_ROOT", str(custom))
-        result = get_ledger_root()
-        assert result == custom.resolve()
+        assert get_ledger_root() == custom.resolve()

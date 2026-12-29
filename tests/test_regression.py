@@ -739,7 +739,7 @@ class TestMaxConcurrency:
         monkeypatch.setattr(
             api,
             "_build_day_inventory_safe",
-            lambda date_str, ledger_root: SimpleNamespace(
+            lambda date_str, ledger_root, *a: SimpleNamespace(
                 sessions=[
                     DailySession(
                         session_id="20260811_100000_bbb",
