@@ -2,6 +2,16 @@
 
 All notable changes to Hermes Summarization Calendar are documented here.
 
+## 1.3.1 — 2026-12-29
+
+### Fixed
+- **Active-profile scoping:** the Calendar now defaults to the **active profile** — the directory `HERMES_HOME` points at — instead of normalising every request up to the Hermes ROOT. One profile's Calendar no longer silently sees another profile's sessions, cron runs, or summary ledger (`hermes_root.resolve_active_profile_home`, `active_profile_label`; `tests/test_profile_scope_root.py`).
+- **Session inventory:** discovery is scoped to the active profile's `state.db` by default; the previous root-wide scan that pulled in sibling profiles is gone.
+- **Cron:** cron runs are read from the active profile's `cron/` store rather than a shared root location, so per-profile routines stay separate.
+- **Per-call profile-home:** the profile home is resolved fresh on every request from the current environment, not captured once at import time, so profile-scoped desktop requests always read the profile they were routed to.
+- **Ledger:** the summary/recap ledger reads stay scoped to the active profile, keeping stored daily roll-ups and session summaries separated per profile.
+- **Cross-profile opt-in:** the Hermes ROOT and sibling profiles are still resolvable, but now only enumerated when a caller explicitly selects cross-profile viewing; it is no longer the default behaviour.
+
 ## 1.3.0 — 2026-12-13
 
 ### Added
